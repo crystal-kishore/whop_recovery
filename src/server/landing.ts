@@ -403,7 +403,7 @@ function renderLandingPage(): string {
       Whop Payment Recovery automatically catches failed subscription payments and recovers
       them via Discord DM — where your members actually are.
     </p>
-    <p class="pricing-heading">% We only take a small commission when we recover real money for you — no recovery, no charge.</p>
+    <p class="pricing-heading">We only take a small commission when we recover real money for you — no recovery, no charge.</p>
     <a class="cta-primary" href="/auth/whop">Connect Whop</a>
     <div class="trust-line"><span class="check">✓</span> No fees unless we recover your money</div>
   </div>
@@ -521,7 +521,7 @@ function renderLandingPage(): string {
 </section>
 
 <footer>
-  &copy; ${new Date().getFullYear()} Whop Payment Recovery. Questions? <a href="mailto:snub.app@gmail.com">Contact support</a>.
+  &copy; ${new Date().getFullYear()} Whop Payment Recovery. Questions? <a href="mailto:snub.app@gmail.com">Contact support</a>. <a href="/privacy">Privacy</a> &middot; <a href="/terms">Terms</a>
 </footer>
 
 </body>

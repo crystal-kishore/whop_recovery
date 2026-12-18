@@ -8,6 +8,8 @@ import { startBillingScheduler } from "../billing/billingScheduler";
 import { initSchema } from "../db/schema";
 import { startReminderScheduler } from "../scheduler/reminderScheduler";
 import { dashboardHandler } from "./dashboard";
+import { embeddedDashboardHandler } from "./embeddedDashboard";
+import { privacyHandler, termsHandler } from "./legal";
 import { landingHandler } from "./landing";
 import { handleWhopWebhook } from "../webhooks/whopWebhook";
 import { handleDodoWebhook } from "../webhooks/dodoWebhook";
@@ -42,6 +44,17 @@ app.get("/auth/discord/callback", discordInviteCallbackHandler);
 app.get("/billing/dodo/connect", dodoConnectHandler);
 app.get("/billing/dodo/return", dodoReturnHandler);
 app.get("/dashboard", dashboardHandler);
+app.get("/privacy", privacyHandler);
+app.get("/terms", termsHandler);
+
+// Whop App Store "dashboard view": Whop loads this inside the creator's
+// business dashboard (dashboard path in the Whop developer dashboard:
+// /dashboard/[companyId]). Auth is Whop's signed user token, not cookies.
+const embeddedDashboard = (req: Request, res: Response, next: NextFunction) => {
+  embeddedDashboardHandler(req, res).catch(next);
+};
+app.get("/dashboard/:companyId", embeddedDashboard);
+app.get("/dashboard/:companyId/*", embeddedDashboard);
 
 app.post("/webhooks/whop", handleWhopWebhook);
 app.post("/webhooks/dodo", handleDodoWebhook);
@@ -68,6 +81,8 @@ function start(): void {
     console.log(`[server] GET  /                 ready (landing page)`);
     console.log(`[server] GET  /health           ready`);
     console.log(`[server] GET  /dashboard         ready`);
+    console.log(`[server] GET  /dashboard/:companyId ready (Whop app dashboard view)`);
+    console.log(`[server] GET  /privacy, /terms   ready`);
     console.log(`[server] POST /webhooks/whop     ready (webhook route registered)`);
     console.log(`[server] POST /webhooks/dodo     ready (webhook route registered)`);
   });
