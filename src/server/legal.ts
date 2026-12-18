@@ -13,8 +13,8 @@ const LAST_UPDATED = "18 December 2026";
 
 function config() {
   return {
-    productName: process.env.PRODUCT_NAME || "Whop Payment Recovery",
-    supportEmail: process.env.SUPPORT_EMAIL || "snub.app@gmail.com",
+    productName: process.env.PRODUCT_NAME || "Rescue DM",
+    supportEmail: process.env.SUPPORT_EMAIL || "support@example.com",
     operatorName: process.env.OPERATOR_NAME || "the operator of this service",
     commissionPercent: process.env.COMMISSION_PERCENT || "15",
   };
