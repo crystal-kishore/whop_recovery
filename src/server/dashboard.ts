@@ -128,7 +128,7 @@ const PAGE_STYLES = `
   .empty-state { text-align: center; padding: 32px; color: #888; background: #fff; border: 1px solid #e0e0e0; border-radius: 8px; }
 `;
 
-function renderPage(bodyHtml: string): string {
+export function renderPage(bodyHtml: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -156,13 +156,28 @@ function renderNotConnected(): string {
   `);
 }
 
-function renderConnected(
+/**
+ * Options for rendering the dashboard inside Whop's iframe. Third-party
+ * cookies are usually blocked there, so the cookie-based setup steps
+ * (Discord bot invite, payment method) can't run in the frame. Instead
+ * their buttons open `setupUrl` in a new top-level tab, which runs the
+ * normal OAuth flow and lands on the full standalone /dashboard.
+ */
+export interface EmbeddedRenderOptions {
+  setupUrl: string;
+}
+
+export function renderConnected(
   creatorAccount: CreatorAccountRecord,
   stats: DashboardStats,
   billingLog: BillingLogRecord[],
-  totalBilled: number
+  totalBilled: number,
+  embedded?: EmbeddedRenderOptions
 ): string {
   const identity = creatorAccount.name || creatorAccount.email || creatorAccount.whop_account_id;
+  const discordHref = embedded ? escapeHtml(embedded.setupUrl) : "/auth/discord";
+  const billingHref = embedded ? escapeHtml(embedded.setupUrl) : "/billing/dodo/connect";
+  const linkTarget = embedded ? ` target="_blank" rel="noopener"` : "";
 
   const discordStep = creatorAccount.discord_guild_id
     ? `
@@ -172,7 +187,7 @@ function renderConnected(
     : `
       <div class="onboarding-step">
         <p>Add our Discord bot to your server so customers who link Discord to Whop can receive recovery DMs.</p>
-        <a class="btn btn-discord" href="/auth/discord">Add our Discord bot to your server</a>
+        <a class="btn btn-discord" href="${discordHref}"${linkTarget}>Add our Discord bot to your server</a>
       </div>`;
 
   const billingStep = creatorAccount.dodo_subscription_id
@@ -183,7 +198,7 @@ function renderConnected(
     : `
       <div class="onboarding-step">
         <p><strong>Required:</strong> connect a payment method so we can bill our ${Math.round(creatorAccount.billing_rate * 100)}% commission on revenue we recover for you (only charged when we actually recover a payment). Recovery messages won't be sent until this is connected.</p>
-        <a class="btn btn-dodo" href="/billing/dodo/connect">Connect payment method</a>
+        <a class="btn btn-dodo" href="${billingHref}"${linkTarget}>Connect payment method</a>
       </div>`;
 
   const rowsHtml = stats.recentPayments.length
