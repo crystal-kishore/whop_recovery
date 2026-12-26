@@ -208,6 +208,14 @@ function ensureCreatorAccountColumns(): void {
   if (!columnNames.has("dodo_payment_method_connected_at")) {
     db.exec("ALTER TABLE creator_accounts ADD COLUMN dodo_payment_method_connected_at TEXT");
   }
+  if (!columnNames.has("trial_ends_at")) {
+    // End of the creator's free trial. During the trial, recovery messages
+    // go out without a connected payment method, and payments that failed
+    // during the trial are never billed. Set once, when the creator first
+    // connects (see upsertCreatorAccount). Null = no trial (accounts that
+    // existed before trials were added).
+    db.exec("ALTER TABLE creator_accounts ADD COLUMN trial_ends_at TEXT");
+  }
   if (!columnNames.has("billing_rate")) {
     // The fraction of recovered revenue we bill this creator (e.g. 0.15 =
     // 15%). Defaults to 15% for every creator but can be adjusted
@@ -254,6 +262,7 @@ export interface CreatorAccountRecord {
   dodo_subscription_id: string | null;
   dodo_payment_method_connected_at: string | null;
   billing_rate: number;
+  trial_ends_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -274,8 +283,8 @@ export interface UpsertCreatorAccountInput {
 export function upsertCreatorAccount(input: UpsertCreatorAccountInput): CreatorAccountRecord {
   try {
     const stmt = db.prepare(`
-      INSERT INTO creator_accounts (whop_account_id, access_token, refresh_token, token_type, expires_at, email, name, whop_company_id, whop_company_name, updated_at)
-      VALUES (@whopAccountId, @accessToken, @refreshToken, @tokenType, @expiresAt, @email, @name, @whopCompanyId, @whopCompanyName, datetime('now'))
+      INSERT INTO creator_accounts (whop_account_id, access_token, refresh_token, token_type, expires_at, email, name, whop_company_id, whop_company_name, trial_ends_at, updated_at)
+      VALUES (@whopAccountId, @accessToken, @refreshToken, @tokenType, @expiresAt, @email, @name, @whopCompanyId, @whopCompanyName, datetime('now', @trialModifier), datetime('now'))
       ON CONFLICT(whop_account_id) DO UPDATE SET
         access_token = excluded.access_token,
         refresh_token = excluded.refresh_token,
@@ -287,7 +296,14 @@ export function upsertCreatorAccount(input: UpsertCreatorAccountInput): CreatorA
         whop_company_name = excluded.whop_company_name,
         updated_at = datetime('now')
     `);
-    stmt.run({ email: null, name: null, whopCompanyId: null, whopCompanyName: null, ...input });
+    stmt.run({
+      email: null,
+      name: null,
+      whopCompanyId: null,
+      whopCompanyName: null,
+      ...input,
+      trialModifier: `+${freeTrialDays()} days`,
+    });
     const record = getCreatorAccountByWhopId(input.whopAccountId);
     if (!record) {
       throw new DatabaseError("Creator account upsert did not return a row.");
@@ -296,6 +312,36 @@ export function upsertCreatorAccount(input: UpsertCreatorAccountInput): CreatorA
   } catch (err) {
     if (err instanceof DatabaseError) throw err;
     throw new DatabaseError(`Failed to upsert creator account: ${(err as Error).message}`);
+  }
+}
+
+/** Length of the free trial new creators get, from FREE_TRIAL_DAYS (default 30). */
+export function freeTrialDays(): number {
+  const days = Number(process.env.FREE_TRIAL_DAYS ?? 30);
+  return Number.isFinite(days) && days >= 0 ? Math.floor(days) : 30;
+}
+
+/** True while a creator's free trial is running. */
+export function isInFreeTrial(creator: Pick<CreatorAccountRecord, "trial_ends_at">, now: Date = new Date()): boolean {
+  if (!creator.trial_ends_at) return false;
+  // SQLite datetime('now') values are UTC without a zone marker.
+  const endsAt = new Date(`${creator.trial_ends_at.replace(" ", "T")}Z`);
+  return !Number.isNaN(endsAt.getTime()) && endsAt.getTime() > now.getTime();
+}
+
+/** Stores a renewed Whop OAuth token for a creator. */
+export function updateCreatorTokens(
+  creatorAccountId: number,
+  tokens: { accessToken: string; refreshToken: string | null; expiresAt: string | null }
+): void {
+  try {
+    db.prepare(
+      `UPDATE creator_accounts
+         SET access_token = ?, refresh_token = COALESCE(?, refresh_token), expires_at = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(tokens.accessToken, tokens.refreshToken, tokens.expiresAt, creatorAccountId);
+  } catch (err) {
+    throw new DatabaseError(`Failed to update creator tokens: ${(err as Error).message}`);
   }
 }
 
@@ -658,8 +704,10 @@ export function getUnbilledRecoveredPayments(creatorAccountId: number): FailedPa
   try {
     return db
       .prepare(
-        `SELECT * FROM failed_payments
-         WHERE creator_account_id = ? AND status = 'recovered' AND billed = 0`
+        `SELECT fp.* FROM failed_payments fp
+         JOIN creator_accounts c ON c.id = fp.creator_account_id
+         WHERE fp.creator_account_id = ? AND fp.status = 'recovered' AND fp.billed = 0
+           AND (c.trial_ends_at IS NULL OR fp.created_at >= c.trial_ends_at)`
       )
       .all(creatorAccountId) as FailedPaymentRecord[];
   } catch (err) {

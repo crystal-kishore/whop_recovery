@@ -4,6 +4,7 @@ import {
   getCreatorAccountBySessionToken,
   getDashboardStats,
   getTotalBilledForCreator,
+  isInFreeTrial,
   type BillingLogRecord,
   type CreatorAccountRecord,
   type DashboardStats,
@@ -194,6 +195,12 @@ export function renderConnected(
     ? `
       <div class="onboarding-step">
         <p><span class="confirmed">&#10003; Payment method connected</span> &mdash; we'll bill your ${Math.round(creatorAccount.billing_rate * 100)}% commission on recovered revenue weekly.</p>
+      </div>`
+    : isInFreeTrial(creatorAccount)
+    ? `
+      <div class="onboarding-step">
+        <p><strong>Free trial until ${escapeHtml(creatorAccount.trial_ends_at?.slice(0, 10))}:</strong> recovery messages are on, and nothing that fails during the trial is ever billed. Connect a payment method before the trial ends to keep recoveries going (${Math.round(creatorAccount.billing_rate * 100)}% of recovered revenue, only when we recover a payment).</p>
+        <a class="btn btn-dodo" href="${billingHref}"${linkTarget}>Connect payment method</a>
       </div>`
     : `
       <div class="onboarding-step">

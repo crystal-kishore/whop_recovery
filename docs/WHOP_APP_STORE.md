@@ -30,3 +30,18 @@ The same server runs the standalone site and the Whop app:
 
 ## Testing
 Install the app on a test business, open the developer tools (cog button) and set the environment to localhost to preview against a local server.
+
+## App-level webhook (required for installed creators)
+A webhook created under one business's Developer > Webhooks only sends that business's events. Creators who install the app from the App Store are covered only by the app's own webhook:
+1. Whop developer dashboard > your app > **Webhooks** > Create webhook.
+2. URL: `https://<base URL>/webhooks/whop`. Events: `payment.failed` and `payment.succeeded`.
+3. Add any webhook permissions Whop asks for on the app's Permissions tab, each with its own reason.
+4. Copy its signing secret into Railway as `WHOP_APP_WEBHOOK_SECRET` and redeploy. `WHOP_WEBHOOK_SECRET` keeps working for the business-level webhook.
+
+Payments for a business that installed the app but hasn't finished setup are recorded and not sent, since there's no link, Discord lookup or billing for them yet.
+
+## Free trial
+New creators get `FREE_TRIAL_DAYS` (default 30) from when they first connect. During the trial, messages go out without a payment method, and payments that failed during the trial are never billed. Accounts that connected before this change have no trial.
+
+## Whop login renewal
+Creator access tokens are renewed with their refresh token shortly before they expire, and once more if Whop answers 401 (`src/auth/whopTokens.ts`). If renewal fails, the creator has to reconnect from the dashboard.
