@@ -6,8 +6,26 @@ import {
   recoverFailedPaymentsForCustomer,
 } from "../db/schema";
 import { sendRecoveryMessage } from "../messaging/sendRecovery";
+import { fetchAsCreator } from "../auth/whopTokens";
+import type { CreatorAccountRecord } from "../db/schema";
 
-const WEBHOOK_SIGNING_SECRET = process.env.WHOP_WEBHOOK_SECRET;
+/**
+ * Signing secrets accepted on POST /webhooks/whop. Two kinds of webhook
+ * deliver here, each with its own secret:
+ *   - WHOP_WEBHOOK_SECRET: a business-level webhook (Developer > Webhooks
+ *     on one business), which only covers that one business.
+ *   - WHOP_APP_WEBHOOK_SECRET: the app-level webhook (the app's own
+ *     Webhooks tab), which covers every business that installed the app
+ *     from the App Store. Without it, installed creators' payment events
+ *     never reach us.
+ * Either may hold several comma-separated secrets, for rotation.
+ */
+function webhookSigningSecrets(): string[] {
+  return [process.env.WHOP_WEBHOOK_SECRET, process.env.WHOP_APP_WEBHOOK_SECRET]
+    .flatMap((value) => (value ?? "").split(","))
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
 
 // Reject requests whose webhook-timestamp is further than this from now, to
 // prevent replay attacks (matches Whop's documented 5 minute tolerance).
@@ -36,8 +54,9 @@ export class WebhookVerificationError extends Error {}
  * invalid, or `WhopWebhookError` if the secret isn't configured.
  */
 export function verifyAndParseWhopWebhook(rawBody: Buffer, headers: Record<string, string>): unknown {
-  if (!WEBHOOK_SIGNING_SECRET) {
-    throw new WhopWebhookError("WHOP_WEBHOOK_SECRET is not configured.");
+  const secrets = webhookSigningSecrets();
+  if (secrets.length === 0) {
+    throw new WhopWebhookError("Neither WHOP_WEBHOOK_SECRET nor WHOP_APP_WEBHOOK_SECRET is configured.");
   }
 
   const webhookId = headers["webhook-id"];
@@ -55,7 +74,9 @@ export function verifyAndParseWhopWebhook(rawBody: Buffer, headers: Record<strin
   }
 
   const signedContent = `${webhookId}.${webhookTimestamp}.${rawBody.toString("utf8")}`;
-  const expectedSignature = createHmac("sha256", WEBHOOK_SIGNING_SECRET).update(signedContent, "utf8").digest();
+  const expectedSignatures = secrets.map((secret) =>
+    createHmac("sha256", secret).update(signedContent, "utf8").digest()
+  );
 
   // The header may contain multiple space-separated "v1,<base64>" values;
   // accept if any of them match.
@@ -71,7 +92,9 @@ export function verifyAndParseWhopWebhook(rawBody: Buffer, headers: Record<strin
     } catch {
       return false;
     }
-    return sigBuffer.length === expectedSignature.length && timingSafeEqual(sigBuffer, expectedSignature);
+    return expectedSignatures.some(
+      (expected) => sigBuffer.length === expected.length && timingSafeEqual(sigBuffer, expected)
+    );
   });
 
   if (!isValid) {
@@ -182,23 +205,19 @@ const WHOP_API_BASE = "https://api.whop.com/api/v1";
  */
 async function fetchMembershipManageUrl(
   membershipId: string | null | undefined,
-  accessToken: string | null | undefined
+  creator: CreatorAccountRecord | null
 ): Promise<{ manageUrl: string | null; productName: string | null }> {
   if (!membershipId) {
     console.error("[whopWebhook] Cannot fetch manage_url: payment event had no membership id.");
     return { manageUrl: null, productName: null };
   }
-  if (!accessToken) {
-    console.error(
-      `[whopWebhook] Cannot fetch manage_url for membership ${membershipId}: no creator access token available.`
-    );
+  if (!creator) {
+    console.error(`[whopWebhook] Cannot fetch manage_url for membership ${membershipId}: business not connected.`);
     return { manageUrl: null, productName: null };
   }
 
   try {
-    const response = await fetch(`${WHOP_API_BASE}/memberships/${membershipId}`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    const response = await fetchAsCreator(creator, `${WHOP_API_BASE}/memberships/${membershipId}`);
 
     if (!response.ok) {
       const body = await response.text();
@@ -241,23 +260,19 @@ async function fetchMembershipManageUrl(
  */
 async function fetchDiscordId(
   userId: string | null | undefined,
-  accessToken: string | null | undefined
+  creator: CreatorAccountRecord | null
 ): Promise<string | null> {
   if (!userId) {
     console.error("[whopWebhook] Cannot fetch discord_id: payment event had no user id.");
     return null;
   }
-  if (!accessToken) {
-    console.error(
-      `[whopWebhook] Cannot fetch discord_id for user ${userId}: no creator access token available.`
-    );
+  if (!creator) {
+    console.error(`[whopWebhook] Cannot fetch discord_id for user ${userId}: business not connected.`);
     return null;
   }
 
   try {
-    const response = await fetch(`${WHOP_API_BASE}/users/${userId}`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    const response = await fetchAsCreator(creator, `${WHOP_API_BASE}/users/${userId}`);
 
     if (!response.ok) {
       const body = await response.text();
@@ -278,15 +293,6 @@ async function fetchDiscordId(
 
 /** POST /webhooks/whop — verifies and processes Whop payment.failed events. */
 export async function handleWhopWebhook(req: Request, res: Response): Promise<void> {
-  // TEMP DEBUG: log the raw incoming request before signature verification
-  // so real Whop-sent payloads can be compared against the local simulator.
-  // Remove once real-webhook debugging is done.
-  console.log("[whopWebhook][DEBUG] Incoming request headers:", JSON.stringify(req.headers, null, 2));
-  console.log(
-    "[whopWebhook][DEBUG] Incoming raw body:",
-    req.rawBody ? req.rawBody.toString("utf8") : "<no rawBody captured>"
-  );
-
   const rawBody = req.rawBody;
   if (!rawBody) {
     console.error("[whopWebhook] Raw request body was not captured; check body parser setup.");
@@ -340,9 +346,9 @@ export async function handleWhopWebhook(req: Request, res: Response): Promise<vo
 
     const { manageUrl: recoveryLink, productName } = await fetchMembershipManageUrl(
       data.membership?.id,
-      creatorAccount?.access_token
+      creatorAccount
     );
-    const discordId = await fetchDiscordId(data.user?.id, creatorAccount?.access_token);
+    const discordId = await fetchDiscordId(data.user?.id, creatorAccount);
     // Prefer the name captured from Whop's Accounts API at OAuth time (the
     // creator's actual business/community display name); fall back to
     // whatever the webhook payload itself provides, so recovery messages
@@ -367,6 +373,17 @@ export async function handleWhopWebhook(req: Request, res: Response): Promise<vo
     });
 
     res.status(200).json({ received: true, id: stored.id });
+
+    // With the app-level webhook, every business that installed the app
+    // sends events, including ones that never finished setup. Without a
+    // connected account we have no link, no Discord lookup and no one to
+    // bill, so the payment is recorded but nothing is sent.
+    if (!creatorAccount) {
+      console.warn(
+        `[whopWebhook] Payment ${stored.id} is for a business that hasn't connected yet; recorded, not sent.`
+      );
+      return;
+    }
 
     // Fire the initial WhatsApp recovery message without blocking the
     // webhook acknowledgment. Errors are logged, not surfaced to Whop.

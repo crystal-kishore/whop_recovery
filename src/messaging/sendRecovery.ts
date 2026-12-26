@@ -1,4 +1,4 @@
-import { getCreatorAccountById, incrementReminderSent, type FailedPaymentRecord } from "../db/schema";
+import { getCreatorAccountById, incrementReminderSent, isInFreeTrial, type FailedPaymentRecord } from "../db/schema";
 import { composeRecoveryEmailSubject, composeRecoveryMessage } from "./composeMessage";
 import { getDiscordProvider, getEmailProvider } from "./provider";
 import type { DiscordProvider, EmailProvider, SendMessageResult } from "./types";
@@ -50,9 +50,11 @@ export async function sendRecoveryMessage(
   // Payments with no creator_account_id (e.g. test scripts) bypass this.
   if (payment.creator_account_id !== null) {
     const creatorAccount = getCreatorAccountById(payment.creator_account_id);
-    if (creatorAccount && !creatorAccount.dodo_subscription_id) {
+    // During the free trial, messages go out without a payment method (and
+    // payments that failed during the trial are never billed).
+    if (creatorAccount && !creatorAccount.dodo_subscription_id && !isInFreeTrial(creatorAccount)) {
       console.warn(
-        `[sendRecovery] Creator ${creatorAccount.id} has not connected a payment method; skipping recovery send for payment ${payment.id}.`
+        `[sendRecovery] Creator ${creatorAccount.id} has no payment method and no active trial; skipping recovery send for payment ${payment.id}.`
       );
       return { success: false, error: "Creator has not connected a payment method." };
     }
@@ -79,17 +81,13 @@ export async function sendRecoveryMessage(
   }
   result.channel = channel;
 
-  const destination = channel === "discord" ? payment.discord_id : payment.customer_email;
+  // Log the channel only: Discord ids and email addresses are member data
+  // and shouldn't sit in server logs.
   if (result.success) {
-    console.log(
-      `[sendRecovery] Sent reminder #${reminderNumber} for payment ${payment.id} via ${channel} (${destination}).`
-    );
+    console.log(`[sendRecovery] Sent reminder #${reminderNumber} for payment ${payment.id} via ${channel}.`);
     incrementReminderSent(payment.id, channel);
   } else {
-    console.error(
-      `[sendRecovery] Failed to send ${channel} message for payment ${payment.id} (${destination}):`,
-      result.error
-    );
+    console.error(`[sendRecovery] Failed to send ${channel} message for payment ${payment.id}:`, result.error);
   }
 
   return result;
