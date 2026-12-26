@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Request, Response } from "express";
 import {
   getCreatorAccountByCompanyId,
+  getFailedPaymentByWhopId,
   insertFailedPayment,
   recoverFailedPaymentsForCustomer,
 } from "../db/schema";
@@ -356,6 +357,12 @@ export async function handleWhopWebhook(req: Request, res: Response): Promise<vo
     // this lookup existed or whose lookup failed.
     const companyName = creatorAccount?.whop_company_name ?? data.company?.title ?? null;
 
+    // Whop can deliver the same event more than once (retries, or a
+    // business that has both its own webhook and the app webhook). Check
+    // right before the insert, after every await above, so two copies can't
+    // both pass: a repeat updates the record but never sends a second DM.
+    const alreadySeen = data.id ? getFailedPaymentByWhopId(data.id) !== null : false;
+
     const stored = insertFailedPayment({
       whopPaymentId: data.id,
       creatorAccountId: creatorAccount?.id ?? null,
@@ -378,6 +385,11 @@ export async function handleWhopWebhook(req: Request, res: Response): Promise<vo
     // sends events, including ones that never finished setup. Without a
     // connected account we have no link, no Discord lookup and no one to
     // bill, so the payment is recorded but nothing is sent.
+    if (alreadySeen) {
+      console.log(`[whopWebhook] Payment ${stored.id} was already received; not sending again.`);
+      return;
+    }
+
     if (!creatorAccount) {
       console.warn(
         `[whopWebhook] Payment ${stored.id} is for a business that hasn't connected yet; recorded, not sent.`
