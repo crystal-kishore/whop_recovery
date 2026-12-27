@@ -126,12 +126,33 @@ export function verifyAndParseWhopWebhook(rawBody: Buffer, headers: Record<strin
  * rather than constructed by hand from product/plan/membership ids (Whop
  * documents no such construction scheme).
  */
-interface WhopPaymentFailedEvent {
+/**
+ * Whop's newer, date-pinned webhook payloads (the app-wide webhook is pinned
+ * to 2026-12-23) differ from the older shape above: `total`/`subtotal` are
+ * Money objects ({ amount: "49.00", currency: "usd", ... }), the business is
+ * `account_id` (on the payment and at the top of the envelope) instead of
+ * `company.id`, the membership is `membership_id`, and the email can be
+ * `customer_email`. The helpers below accept both shapes.
+ */
+interface WhopMoney {
+  amount?: string | number | null;
+  currency?: string | null;
+}
+
+interface WhopEnvelope {
+  account_id?: string | null;
+  company_id?: string | null;
+}
+
+interface WhopPaymentFailedEvent extends WhopEnvelope {
   type: "payment.failed";
   data: {
     id: string;
-    total?: number;
-    subtotal?: number;
+    total?: number | WhopMoney | null;
+    subtotal?: number | WhopMoney | null;
+    account_id?: string | null;
+    membership_id?: string | null;
+    customer_email?: string | null;
     recovery_url?: string | null;
     currency?: string;
     failure_message?: string;
@@ -154,10 +175,12 @@ function isPaymentFailedEvent(payload: unknown): payload is WhopPaymentFailedEve
   );
 }
 
-interface WhopPaymentSucceededEvent {
+interface WhopPaymentSucceededEvent extends WhopEnvelope {
   type: "payment.succeeded";
   data: {
     id: string;
+    account_id?: string | null;
+    customer_email?: string | null;
     company?: { id?: string; title?: string };
     customer_phone?: string | null;
     member?: { phone?: string | null };
@@ -190,6 +213,34 @@ function extractCustomerPhone(data: {
   membership?: { phone_number?: string | null };
 }): string | null {
   return data.customer_phone ?? data.member?.phone ?? data.membership?.phone_number ?? null;
+}
+
+/** The business id, from whichever place this payload version puts it. */
+function extractCompanyId(
+  envelope: WhopEnvelope,
+  data: { company?: { id?: string }; account_id?: string | null }
+): string | null {
+  const id = data.company?.id ?? data.account_id ?? envelope.account_id ?? envelope.company_id ?? null;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+/** A plain number from either a number or a Money object; 0 if neither. */
+function moneyToNumber(value: number | WhopMoney | null | undefined): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value && typeof value === "object") {
+    const n = typeof value.amount === "number" ? value.amount : parseFloat(String(value.amount ?? ""));
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function moneyCurrency(value: number | WhopMoney | null | undefined): string | null {
+  return value && typeof value === "object" && typeof value.currency === "string" ? value.currency : null;
+}
+
+/** Only strings reach the database; anything else becomes null. */
+function str(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 const WHOP_API_BASE = "https://api.whop.com/api/v1";
@@ -318,11 +369,12 @@ export async function handleWhopWebhook(req: Request, res: Response): Promise<vo
     if (isPaymentSucceededEvent(payload)) {
       const { data } = payload;
       try {
-        const creatorAccount = data.company?.id ? getCreatorAccountByCompanyId(data.company.id) : null;
+        const companyId = extractCompanyId(payload, data);
+        const creatorAccount = companyId ? getCreatorAccountByCompanyId(companyId) : null;
 
         const recovered = recoverFailedPaymentsForCustomer({
           creatorAccountId: creatorAccount?.id ?? null,
-          customerEmail: data.user?.email ?? null,
+          customerEmail: str(data.user?.email) ?? str(data.customer_email),
           customerPhone: extractCustomerPhone(data),
         });
 
@@ -343,10 +395,11 @@ export async function handleWhopWebhook(req: Request, res: Response): Promise<vo
   const { data } = payload;
 
   try {
-    const creatorAccount = data.company?.id ? getCreatorAccountByCompanyId(data.company.id) : null;
+    const companyId = extractCompanyId(payload, data);
+    const creatorAccount = companyId ? getCreatorAccountByCompanyId(companyId) : null;
 
     const { manageUrl: recoveryLink, productName } = await fetchMembershipManageUrl(
-      data.membership?.id,
+      data.membership?.id ?? str(data.membership_id) ?? undefined,
       creatorAccount
     );
     const discordId = await fetchDiscordId(data.user?.id, creatorAccount);
@@ -366,15 +419,15 @@ export async function handleWhopWebhook(req: Request, res: Response): Promise<vo
     const stored = insertFailedPayment({
       whopPaymentId: data.id,
       creatorAccountId: creatorAccount?.id ?? null,
-      customerName: data.user?.name ?? null,
-      customerEmail: data.user?.email ?? null,
-      customerPhone: extractCustomerPhone(data),
+      customerName: str(data.user?.name),
+      customerEmail: str(data.user?.email) ?? str(data.customer_email),
+      customerPhone: str(extractCustomerPhone(data)),
       discordId,
-      companyName,
+      companyName: str(companyName),
       productName,
-      amountDue: data.total ?? data.subtotal ?? 0,
-      currency: data.currency ?? "usd",
-      failureReason: data.failure_message ?? null,
+      amountDue: moneyToNumber(data.total) ?? moneyToNumber(data.subtotal) ?? 0,
+      currency: str(data.currency) ?? moneyCurrency(data.total) ?? "usd",
+      failureReason: str(data.failure_message),
       recoveryLink,
       rawEvent: rawBody.toString("utf8"),
     });
